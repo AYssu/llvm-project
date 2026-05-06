@@ -42,3 +42,41 @@ chat](https://discord.gg/xS7Z362),
 
 The LLVM project has adopted a [code of conduct](https://llvm.org/docs/CodeOfConduct.html) for
 participants to all modes of communication within the project.
+
+## OLLVM Obfuscation Support (Custom)
+
+This fork currently supports the following IR obfuscation passes:
+
+- `-mllvm -irobf` : master switch for obfuscation pass manager
+- `-mllvm -fla` : control-flow flattening
+- `-mllvm -sobf` : constant string encryption
+- `-mllvm -ibr` : indirect branch obfuscation
+- `-mllvm -icall` : indirect call obfuscation
+- `-mllvm -igv` : indirect global variable obfuscation
+- `-mllvm -sub` : instruction substitution obfuscation
+- `-mllvm -sub_loop=<N>` : repeat substitution pass per function (`N > 0`, default `1`)
+
+### YAML configuration (`-mllvm -goron-cfg=<path>`)
+
+Supported keys:
+
+- `ControlFlowFlatten`
+- `ConstantStringEncryption`
+- `IndirectBr`
+- `IndirectCall`
+- `IndirectGV`
+- `InstructionSubstitution`
+- `Filter` (function-name whitelist)
+
+### Function-level control
+
+- Annotation-based enable/disable is supported via `llvm.global.annotations`
+  (e.g. `fla` / `nofla`, `sub` / `nosub`).
+- Name-based filtering is supported via `Filter` in `goron.yaml`.
+
+### Obfuscation code source
+
+The obfuscation-related code in this fork is based on / adapted from:
+
+- [AYssu/Arkari](https://github.com/AYssu/Arkari.git)
+- [AYssu/obfuscator-ollvm](https://github.com/AYssu/obfuscator-ollvm.git)
