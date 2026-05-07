@@ -9,6 +9,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/CryptoUtils.h"
 #include <map>
 #include <set>
@@ -18,6 +19,35 @@
 #define DEBUG_TYPE "string-encryption"
 
 using namespace llvm;
+
+static cl::opt<bool> EnableStringEncryptionDebug(
+    "sobf-debug", cl::init(false), cl::NotHidden,
+    cl::desc("Enable sobf replacement debug logs."), cl::ZeroOrMore);
+
+static void logSobfReplace(Function *F, GlobalVariable *FromGV,
+                           GlobalVariable *ToGV, Value *OldOperand,
+                           Value *NewOperand, Instruction &Inst) {
+  if (!EnableStringEncryptionDebug)
+    return;
+
+  errs() << "[sobf-debug] function=" << F->getName() << " ";
+  errs() << "from=" << FromGV->getName() << " ";
+  errs() << "to=" << ToGV->getName() << "\n";
+  errs() << "  old-op: ";
+  if (OldOperand)
+    OldOperand->print(errs());
+  else
+    errs() << "<null>";
+  errs() << "\n  new-op: ";
+  if (NewOperand)
+    NewOperand->print(errs());
+  else
+    errs() << "<null>";
+  errs() << "\n  use-inst: ";
+  Inst.print(errs());
+  errs() << "\n";
+}
+
 namespace {
 struct StringEncryption : public ModulePass {
   static char ID;
@@ -372,6 +402,73 @@ void StringEncryption::lowerGlobalConstantStruct(ConstantStruct *CS, IRBuilder<>
   }
 }
 
+static GlobalVariable *resolveBaseGlobal(Value *V) {
+  if (auto *GV = dyn_cast<GlobalVariable>(V))
+    return GV;
+  if (auto *CE = dyn_cast<ConstantExpr>(V)) {
+    if (CE->getNumOperands() > 0 &&
+        (CE->getOpcode() == Instruction::GetElementPtr || CE->isCast()))
+      return resolveBaseGlobal(CE->getOperand(0));
+    return nullptr;
+  }
+  if (auto *GEP = dyn_cast<GetElementPtrInst>(V))
+    return resolveBaseGlobal(GEP->getPointerOperand());
+  if (auto *Cast = dyn_cast<CastInst>(V))
+    return resolveBaseGlobal(Cast->getOperand(0));
+  return nullptr;
+}
+
+static Value *rewriteStringOperand(Value *Op, GlobalVariable *FromGV,
+                                   GlobalVariable *ToGV, Instruction &UseInst) {
+  if (Op == FromGV)
+    return ToGV;
+
+  if (auto *CE = dyn_cast<ConstantExpr>(Op)) {
+    SmallVector<Constant *, 8> Ops;
+    Ops.reserve(CE->getNumOperands());
+    bool Changed = false;
+    for (unsigned i = 0; i < CE->getNumOperands(); ++i) {
+      Constant *COp = cast<Constant>(CE->getOperand(i));
+      if (COp == FromGV) {
+        Ops.push_back(ToGV);
+        Changed = true;
+      } else {
+        Ops.push_back(COp);
+      }
+    }
+    if (Changed)
+      return CE->getWithOperands(Ops, CE->getType(), true);
+    return Op;
+  }
+
+  IRBuilder<> IRB(&UseInst);
+  if (auto *GEP = dyn_cast<GetElementPtrInst>(Op)) {
+    if (resolveBaseGlobal(GEP->getPointerOperand()) == FromGV) {
+      SmallVector<Value *, 8> Idx;
+      Idx.reserve(GEP->getNumIndices());
+      for (auto It = GEP->idx_begin(); It != GEP->idx_end(); ++It)
+        Idx.push_back(*It);
+      Value *NewPtr = IRB.CreateGEP(GEP->getSourceElementType(), ToGV, Idx);
+      if (NewPtr->getType() != GEP->getType())
+        NewPtr = IRB.CreateBitCast(NewPtr, GEP->getType());
+      return NewPtr;
+    }
+    return Op;
+  }
+
+  if (auto *Cast = dyn_cast<CastInst>(Op)) {
+    if (resolveBaseGlobal(Cast->getOperand(0)) == FromGV) {
+      Value *NewBase = ToGV;
+      if (NewBase->getType() != Cast->getOperand(0)->getType())
+        NewBase = IRB.CreateBitCast(NewBase, Cast->getOperand(0)->getType());
+      return IRB.CreateCast(Cast->getOpcode(), NewBase, Cast->getType());
+    }
+    return Op;
+  }
+
+  return Op;
+}
+
 bool StringEncryption::processConstantStringUse(Function *F) {
   if (!toObfuscate(flag, F, "cse")) {
     return false;
@@ -394,24 +491,28 @@ bool StringEncryption::processConstantStringUse(Function *F) {
       }
       if (isa<LandingPadInst>(Inst) || isa<CleanupPadInst>(Inst) ||
         isa<CatchPadInst>(Inst) || isa<CatchReturnInst>(Inst) ||
-        isa<CatchSwitchInst>(Inst) || isa<ResumeInst>(Inst) ||
-        isa<CallInst>(Inst)) {
+        isa<CatchSwitchInst>(Inst) || isa<ResumeInst>(Inst)) {
         continue;
       }
       if (PHINode *PHI = dyn_cast<PHINode>(&Inst)) {
         for (unsigned int i = 0; i < PHI->getNumIncomingValues(); ++i) {
-          if (GlobalVariable *GV = dyn_cast<GlobalVariable>(PHI->getIncomingValue(i))) {
+          Value *Incoming = PHI->getIncomingValue(i);
+          if (GlobalVariable *GV = resolveBaseGlobal(Incoming)) {
             auto Iter1 = CSPEntryMap.find(GV);
             auto Iter2 = CSUserMap.find(GV);
             if (Iter2 != CSUserMap.end()) { // GV is a constant string user
               CSUser *User = Iter2->second;
               if (DecryptedGV.count(GV) > 0) {
-                Inst.replaceUsesOfWith(GV, User->DecGV);
+                Value *NewOp = rewriteStringOperand(Incoming, GV, User->DecGV, Inst);
+                PHI->setIncomingValue(i, NewOp);
+                logSobfReplace(F, GV, User->DecGV, Incoming, NewOp, Inst);
               } else {
                 Instruction *InsertPoint = PHI->getIncomingBlock(i)->getTerminator();
                 IRBuilder<> IRB(InsertPoint);
                 IRB.CreateCall(User->InitFunc, {User->DecGV});
-                Inst.replaceUsesOfWith(GV, User->DecGV);
+                Value *NewOp = rewriteStringOperand(Incoming, GV, User->DecGV, Inst);
+                PHI->setIncomingValue(i, NewOp);
+                logSobfReplace(F, GV, User->DecGV, Incoming, NewOp, Inst);
                 MaybeDeadGlobalVars.insert(GV);
                 DecryptedGV.insert(GV);
                 Changed = true;
@@ -419,7 +520,9 @@ bool StringEncryption::processConstantStringUse(Function *F) {
             } else if (Iter1 != CSPEntryMap.end()) { // GV is a constant string
               CSPEntry *Entry = Iter1->second;
               if (DecryptedGV.count(GV) > 0) {
-                Inst.replaceUsesOfWith(GV, Entry->DecGV);
+                Value *NewOp = rewriteStringOperand(Incoming, GV, Entry->DecGV, Inst);
+                PHI->setIncomingValue(i, NewOp);
+                logSobfReplace(F, GV, Entry->DecGV, Incoming, NewOp, Inst);
               } else {
                 Instruction *InsertPoint = PHI->getIncomingBlock(i)->getTerminator();
                 IRBuilder<> IRB(InsertPoint);
@@ -432,7 +535,9 @@ bool StringEncryption::processConstantStringUse(Function *F) {
                     {IRB.getInt32(0), IRB.getInt32(Entry->Offset)});
                 IRB.CreateCall(Entry->DecFunc, {OutBuf, Data});
 
-                Inst.replaceUsesOfWith(GV, Entry->DecGV);
+                Value *NewOp = rewriteStringOperand(Incoming, GV, Entry->DecGV, Inst);
+                PHI->setIncomingValue(i, NewOp);
+                logSobfReplace(F, GV, Entry->DecGV, Incoming, NewOp, Inst);
                 MaybeDeadGlobalVars.insert(GV);
                 DecryptedGV.insert(GV);
                 Changed = true;
@@ -441,18 +546,23 @@ bool StringEncryption::processConstantStringUse(Function *F) {
           }
         }
       } else {
-        for (User::op_iterator op = Inst.op_begin(); op != Inst.op_end(); ++op) {
-          if (GlobalVariable *GV = dyn_cast<GlobalVariable>(*op)) {
+        for (unsigned OpIdx = 0; OpIdx < Inst.getNumOperands(); ++OpIdx) {
+          Value *Operand = Inst.getOperand(OpIdx);
+          if (GlobalVariable *GV = resolveBaseGlobal(Operand)) {
             auto Iter1 = CSPEntryMap.find(GV);
             auto Iter2 = CSUserMap.find(GV);
             if (Iter2 != CSUserMap.end()) {
               CSUser *User = Iter2->second;
               if (DecryptedGV.count(GV) > 0) {
-                Inst.replaceUsesOfWith(GV, User->DecGV);
+                Value *NewOp = rewriteStringOperand(Operand, GV, User->DecGV, Inst);
+                Inst.setOperand(OpIdx, NewOp);
+                logSobfReplace(F, GV, User->DecGV, Operand, NewOp, Inst);
               } else {
                 IRBuilder<> IRB(&Inst);
                 IRB.CreateCall(User->InitFunc, {User->DecGV});
-                Inst.replaceUsesOfWith(GV, User->DecGV);
+                Value *NewOp = rewriteStringOperand(Operand, GV, User->DecGV, Inst);
+                Inst.setOperand(OpIdx, NewOp);
+                logSobfReplace(F, GV, User->DecGV, Operand, NewOp, Inst);
                 MaybeDeadGlobalVars.insert(GV);
                 DecryptedGV.insert(GV);
                 Changed = true;
@@ -460,7 +570,9 @@ bool StringEncryption::processConstantStringUse(Function *F) {
             } else if (Iter1 != CSPEntryMap.end()) {
               CSPEntry *Entry = Iter1->second;
               if (DecryptedGV.count(GV) > 0) {
-                Inst.replaceUsesOfWith(GV, Entry->DecGV);
+                Value *NewOp = rewriteStringOperand(Operand, GV, Entry->DecGV, Inst);
+                Inst.setOperand(OpIdx, NewOp);
+                logSobfReplace(F, GV, Entry->DecGV, Operand, NewOp, Inst);
               } else {
                 IRBuilder<> IRB(&Inst);
 
@@ -472,7 +584,9 @@ bool StringEncryption::processConstantStringUse(Function *F) {
                     {IRB.getInt32(0), IRB.getInt32(Entry->Offset)});
                 IRB.CreateCall(Entry->DecFunc, {OutBuf, Data});
 
-                Inst.replaceUsesOfWith(GV, Entry->DecGV);
+                Value *NewOp = rewriteStringOperand(Operand, GV, Entry->DecGV, Inst);
+                Inst.setOperand(OpIdx, NewOp);
+                logSobfReplace(F, GV, Entry->DecGV, Operand, NewOp, Inst);
                 MaybeDeadGlobalVars.insert(GV);
                 DecryptedGV.insert(GV);
                 Changed = true;

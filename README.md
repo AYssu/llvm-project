@@ -50,6 +50,7 @@ This fork currently supports the following IR obfuscation passes:
 - `-mllvm -irobf` : master switch for obfuscation pass manager
 - `-mllvm -fla` : control-flow flattening
 - `-mllvm -sobf` : constant string encryption
+- `-mllvm -sobf-debug` : print per-replacement sobf debug logs at compile time
 - `-mllvm -ibr` : indirect branch obfuscation
 - `-mllvm -icall` : indirect call obfuscation
 - `-mllvm -igv` : indirect global variable obfuscation
@@ -73,6 +74,28 @@ Supported keys:
 - Annotation-based enable/disable is supported via `llvm.global.annotations`
   (e.g. `fla` / `nofla`, `sub` / `nosub`).
 - Name-based filtering is supported via `Filter` in `goron.yaml`.
+
+### Quick validation commands
+
+Build and run with the local toolchain (host binary):
+
+```bash
+/home/ayssu/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++ \
+  -O2 -std=c++17 -mllvm -sobf -mllvm -sobf-debug \
+  main.cpp -o test_sobf
+
+./test_sobf
+strings -n 3 test_sobf | grep -n 'Hello\|OLLVM'
+```
+
+Build with `ndk-build` (Android target):
+
+```bash
+/home/ayssu/android-ndk-r27d/ndk-build -B
+```
+
+When `-mllvm -sobf-debug` is enabled, compile output includes lines like:
+`[sobf-debug] function=main from=.str to=dec0.str`.
 
 ### Obfuscation code source
 
